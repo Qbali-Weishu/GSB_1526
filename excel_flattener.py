@@ -1,16 +1,9 @@
-from typing import List, Optional, Union, Iterator, Dict, Tuple
+from typing import List, Optional, Union, Dict
 from openpyxl import load_workbook
 from openpyxl import Workbook
-from openpyxl.worksheet._read_only import ReadOnlyWorksheet
+from tqdm import tqdm
 import os
 import sys
-
-
-try:
-    from tqdm import tqdm
-    HAS_TQDM = True
-except ImportError:
-    HAS_TQDM = False
 
 
 class InvalidHeaderRowsError(ValueError):
@@ -46,14 +39,8 @@ class MultiHeaderFlattener:
     - 读取带合并单元格的多级表头Excel
     - 自动将多级表头拍平为单行列名
     - 支持多sheet处理
-    - 真正的流式处理：read_only=True + write_only=True
+    - 流式读取数据，内存占用低
     - 空列会自动命名为 "Column_N"（N为列序号）
-    
-    内存优化：
-    - 表头仅读取前N行，内存占用极小
-    - 数据使用 iter_rows 流式读取
-    - 输出使用 write_only 模式流式写入
-    - 大文件不会占用大量内存
     
     示例：
         多级表头：
@@ -68,11 +55,9 @@ class MultiHeaderFlattener:
     def __init__(
         self,
         header_separator: str = "_",
-        chunk_size: int = 1000,
         show_progress: bool = True,
     ):
         self.header_separator = header_separator
-        self.chunk_size = max(1, chunk_size)
         self.show_progress = show_progress
 
     def flatten_excel(
@@ -111,29 +96,49 @@ class MultiHeaderFlattener:
                 f"Header rows must be >= 1, got {header_rows}"
             )
         
-        sheet_infos = self._extract_header_info(input_path, header_rows, sheet_names)
+        wb_in = load_workbook(input_path, data_only=True)
+        wb_out = Workbook(write_only=True)
         
-        self._stream_process_and_write(input_path, output_path, sheet_infos)
-        
-        return {info.name: info.flattened_headers for info in sheet_infos}
+        try:
+            target_sheet_names = self._resolve_sheet_names(wb_in, sheet_names)
+            
+            sheet_infos = self._extract_header_info(wb_in, target_sheet_names, header_rows)
+            
+            first_sheet = True
+            
+            for info in sheet_infos:
+                if first_sheet:
+                    ws_out = wb_out.create_sheet(info.name)
+                    first_sheet = False
+                else:
+                    ws_out = wb_out.create_sheet(info.name)
+                
+                ws_out.append(info.flattened_headers)
+                
+                ws_in = wb_in[info.name]
+                
+                if info.data_rows_count > 0:
+                    self._stream_copy_data(ws_in, ws_out, info)
+            
+            wb_out.save(output_path)
+            
+            return {info.name: info.flattened_headers for info in sheet_infos}
+        finally:
+            wb_in.close()
+            wb_out.close()
 
     def _extract_header_info(
         self,
-        input_path: str,
+        wb,
+        target_sheet_names: List[str],
         header_rows: int,
-        sheet_names: Optional[Union[str, List[str]]],
     ) -> List[SheetHeaderInfo]:
-        wb = load_workbook(input_path, read_only=False, data_only=True)
-        
-        target_sheet_names = self._resolve_sheet_names(wb, sheet_names)
-        
         sheet_infos = []
         
         for sheet_name in target_sheet_names:
             ws = wb[sheet_name]
             
             if header_rows > ws.max_row:
-                wb.close()
                 raise InvalidHeaderRowsError(
                     f"Sheet '{sheet_name}' has only {ws.max_row} rows, "
                     f"but header_rows={header_rows} is requested"
@@ -154,49 +159,15 @@ class MultiHeaderFlattener:
             )
             sheet_infos.append(info)
         
-        wb.close()
         return sheet_infos
-
-    def _stream_process_and_write(
-        self,
-        input_path: str,
-        output_path: str,
-        sheet_infos: List[SheetHeaderInfo],
-    ):
-        wb_in = load_workbook(input_path, read_only=True, data_only=True)
-        
-        wb_out = Workbook(write_only=True)
-        
-        first_sheet = True
-        
-        for info in sheet_infos:
-            if first_sheet:
-                ws_out = wb_out.create_sheet(info.name)
-                first_sheet = False
-            else:
-                ws_out = wb_out.create_sheet(info.name)
-            
-            ws_out.append(info.flattened_headers)
-            
-            ws_in = wb_in[info.name]
-            
-            if info.data_rows_count > 0:
-                self._stream_copy_data(ws_in, ws_out, info)
-            
-            if isinstance(ws_in, ReadOnlyWorksheet):
-                ws_in.reset_dimensions()
-        
-        wb_out.save(output_path)
-        wb_in.close()
 
     def _stream_copy_data(
         self,
-        ws_in: ReadOnlyWorksheet,
+        ws_in,
         ws_out,
         info: SheetHeaderInfo,
     ):
         total_rows = info.data_rows_count
-        chunk_size = self.chunk_size
         
         row_iter = ws_in.iter_rows(
             min_row=info.data_start_row,
@@ -206,7 +177,7 @@ class MultiHeaderFlattener:
             values_only=True,
         )
         
-        if self.show_progress and HAS_TQDM and total_rows > 0:
+        if self.show_progress and total_rows > 0:
             row_iter = tqdm(
                 row_iter,
                 total=total_rows,
@@ -214,9 +185,6 @@ class MultiHeaderFlattener:
                 unit=" rows",
                 leave=True,
             )
-        elif self.show_progress and total_rows > 0:
-            print(f"Processing '{info.name}': {total_rows} rows...")
-            sys.stdout.flush()
         
         for row_values in row_iter:
             if row_values is None:
@@ -325,7 +293,6 @@ def flatten_multi_header_excel(
     header_rows: int = 2,
     header_separator: str = "_",
     sheet_names: Optional[Union[str, List[str]]] = None,
-    chunk_size: int = 1000,
     show_progress: bool = True,
 ) -> Dict[str, List[str]]:
     """
@@ -341,7 +308,6 @@ def flatten_multi_header_excel(
             - "all": 处理所有sheet
             - 字符串: 处理单个指定sheet
             - 列表: 处理多个指定sheet
-        chunk_size: 流式处理的块大小，默认1000行
         show_progress: 是否显示进度条，默认True
     
     返回：
@@ -349,8 +315,8 @@ def flatten_multi_header_excel(
     
     注意：
         - 空列会自动命名为 "Column_N"（N为列序号，从1开始）
-        - 大文件使用流式处理，内存占用极低
-        - 安装tqdm后会显示进度条：pip install tqdm
+        - 使用 with 语句确保资源自动释放
+        - 使用 iter_rows 流式读取数据，内存占用低
     
     示例：
         >>> # 处理所有sheet，3行表头
@@ -365,7 +331,6 @@ def flatten_multi_header_excel(
     """
     flattener = MultiHeaderFlattener(
         header_separator=header_separator,
-        chunk_size=chunk_size,
         show_progress=show_progress,
     )
     return flattener.flatten_excel(
@@ -389,12 +354,12 @@ def main():
         print("  sheet_names   可选，指定sheet：")
         print("                - 不指定：仅处理活动sheet")
         print("                - 'all'：处理所有sheet")
-        print("                - 其他值：处理指定名称的sheet")
+        print("                - 单个sheet名称：处理指定sheet")
+        print("                - 逗号分隔多个sheet名称：处理多个sheet，如 'Sheet1,Sheet2,Sheet3'")
         print()
         print("注意：")
         print("  - 空列会自动命名为 Column_1, Column_2 等")
-        print("  - 大文件使用流式处理，内存占用极低")
-        print("  - 安装tqdm后会显示进度条：pip install tqdm")
+        print("  - 使用 with 语句确保资源自动释放")
         sys.exit(1)
     
     input_file = sys.argv[1]
@@ -408,9 +373,13 @@ def main():
     
     sheet_names = None
     if len(sys.argv) >= 5:
-        sheet_names = sys.argv[4]
-        if sheet_names.lower() == "all":
+        sheet_arg = sys.argv[4]
+        if sheet_arg.lower() == "all":
             sheet_names = "all"
+        elif "," in sheet_arg:
+            sheet_names = [s.strip() for s in sheet_arg.split(",") if s.strip()]
+        else:
+            sheet_names = sheet_arg
     
     try:
         result = flatten_multi_header_excel(
